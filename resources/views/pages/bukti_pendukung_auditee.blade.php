@@ -5,8 +5,8 @@
         itemToDelete: null,
         // Base URL untuk hapus dokumen
         baseUrl: '{{ url('bukti-pendukung') }}',
-        // Array untuk menyimpan upload offline (hanya untuk auditee)
-        offlineUploads: {{ auth()->user()->hasRole('Auditee') ? "JSON.parse(localStorage.getItem('offlineUploads') || '[]')" : '[]' }},
+        // Array metadata dokumen di antrean offline (IndexedDB) — diisi via refreshQueue()
+        offlineUploads: [],
         // State untuk sync
         isSyncing: false,
         // Status online/offline (hanya untuk auditee)
@@ -22,40 +22,33 @@
             this.notification.show = true;
             setTimeout(() => this.notification.show = false, 5000);
         },
-        // Convert data URL ke Blob
-        dataURLtoBlob(dataurl, mimeType) {
-            const arr = dataurl.split(',');
-            const bstr = atob(arr[1]);
-            let n = bstr.length;
-            const u8arr = new Uint8Array(n);
-            while(n--) { u8arr[n] = bstr.charCodeAt(n); }
-            return new Blob([u8arr], { type: mimeType });
+        // Refresh daftar & jumlah dokumen di antrean IndexedDB (untuk UI)
+        async refreshQueue() {
+            if (!this.isAuditee || typeof offlineQueue === 'undefined') return;
+            const items = await offlineQueue.pending();
+            // Simpan metadata saja (tanpa blob) untuk keperluan tampilan
+            this.offlineUploads = items.map(({ id, nama_dokumen, filename, filetype, temuan_id, createdAt, attempts }) =>
+                ({ id, nama_dokumen, filename, filetype, temuan_id, createdAt, attempts }));
         },
-        // Simpan data form offline (hanya untuk auditee)
-        saveOffline(formData) {
+        // Simpan data form offline ke antrean IndexedDB (hanya untuk auditee)
+        // + daftarkan Background Sync agar terkirim otomatis saat online
+        async saveOffline(formData) {
             if (!this.isAuditee) {
                 console.log('Offline save not available for non-auditee users');
                 return;
             }
-            
-            const uploads = this.offlineUploads;
+
             const file = formData.get('file');
-            const reader = new FileReader();
-            reader.readAsDataURL(file);
-            reader.onload = () => {
-                const newUpload = {
-                    temuan_id: formData.get('temuan_id'),
-                    nama_dokumen: formData.get('nama_dokumen'),
-                    fileData: reader.result,
-                    filename: file.name,
-                    filetype: file.type,
-                    createdAt: new Date().toISOString()
-                };
-                uploads.push(newUpload);
-                localStorage.setItem('offlineUploads', JSON.stringify(uploads));
-                this.offlineUploads = uploads;
-                console.log('Saved offline upload:', newUpload.nama_dokumen, 'Total offline uploads:', uploads.length);
-            };
+            const id = await offlineQueue.save(file, {
+                temuan_id: formData.get('temuan_id'),
+                nama_dokumen: formData.get('nama_dokumen'),
+                filename: file.name,
+                filetype: file.type,
+                url: '{{ route('bukti-pendukung.store') }}',
+                csrf: '{{ csrf_token() }}',
+            });
+            await this.refreshQueue();
+            console.log('Saved offline upload to IndexedDB queue, id:', id, '| total:', this.offlineUploads.length);
         },
         // Tangani submit form upload
         submitUpload(event) {
@@ -130,20 +123,22 @@
                 console.log('SYNC SKIPPED - Device is offline or simulating offline');
                 return;
             }
-            
-            const uploads = [...this.offlineUploads]; // Copy array untuk menghindari mutation
+
+            // Ambil antrean dari IndexedDB (berisi Blob file asli)
+            const uploads = await offlineQueue.pending();
             if (!uploads.length) {
+                await this.refreshQueue();
                 console.log('SYNC SKIPPED - No offline uploads to sync');
                 return;
             }
-            
+
             // Set loading state
             this.isSyncing = true;
-            console.log('=== STARTING SYNC PROCESS ===');
+            console.log('=== STARTING SYNC PROCESS (antrean IndexedDB) ===');
             console.log('Uploads to process:', uploads.length);
             let successCount = 0;
-            const failedUploads = [];
-            
+            const failedIds = [];
+
             try {
                 for (let i = 0; i < uploads.length; i++) {
                     const u = uploads[i];
@@ -153,35 +148,36 @@
                         temuan_id: u.temuan_id,
                         filename: u.filename,
                         filetype: u.filetype,
-                        createdAt: u.createdAt
+                        createdAt: u.createdAt,
+                        attempts: u.attempts
                     });
-                    
+
                     try {
                         const fd = new FormData();
-                        fd.append('_token', '{{ csrf_token() }}');
+                        fd.append('_token', u.csrf || '{{ csrf_token() }}');
                         fd.append('temuan_id', u.temuan_id);
                         fd.append('nama_dokumen', u.nama_dokumen);
-                        const blob = this.dataURLtoBlob(u.fileData, u.filetype);
-                        fd.append('file', blob, u.filename);
-                        
-                        console.log('Sending POST request to:', '{{ route('bukti-pendukung.store') }}');
-                        
-                        const response = await fetch('{{ route('bukti-pendukung.store') }}', { 
-                            method: 'POST', 
+                        fd.append('file', u.file, u.filename); // Blob asli dari antrean
+
+                        console.log('Sending POST request to:', u.url || '{{ route('bukti-pendukung.store') }}');
+
+                        const response = await fetch(u.url || '{{ route('bukti-pendukung.store') }}', {
+                            method: 'POST',
                             body: fd,
                             headers: {
                                 'X-Requested-With': 'XMLHttpRequest'
                             }
                         });
-                        
+
                         console.log('Response status:', response.status);
                         console.log('Response ok:', response.ok);
-                        
+
                         if (response.ok) {
                             successCount++;
+                            await offlineQueue.remove(u.id); // bersihkan dari antrean
                             console.log('✅ Upload SUCCESS for:', u.nama_dokumen);
                             this.showNotification(`Berhasil upload: ${u.nama_dokumen}`);
-                            
+
                             // Delay antar upload untuk menghindari overload server
                             if (i < uploads.length - 1) {
                                 console.log('Waiting 500ms before next upload...');
@@ -191,36 +187,31 @@
                             console.error('❌ Upload FAILED for:', u.nama_dokumen, 'Status:', response.status);
                             const responseText = await response.text();
                             console.error('Response text:', responseText);
-                            failedUploads.push(u);
+                            await offlineQueue.markFailed(u.id);
+                            failedIds.push(u.id);
                         }
                     } catch (e) {
                         console.error('❌ Upload ERROR for:', u.nama_dokumen, 'Error:', e);
-                        failedUploads.push(u);
+                        await offlineQueue.markFailed(u.id);
+                        failedIds.push(u.id);
                     }
                 }
             } finally {
                 // Reset loading state
                 this.isSyncing = false;
+                await this.refreshQueue();
                 console.log('=== SYNC PROCESS COMPLETED ===');
             }
-            
+
             console.log('SYNC RESULTS:');
             console.log('- Success count:', successCount);
-            console.log('- Failed count:', failedUploads.length);
-            console.log('- Failed uploads:', failedUploads);
-            
-            // Update localStorage dengan data yang gagal upload
-            if (failedUploads.length > 0) {
-                console.log('⚠️ Some uploads failed, keeping in localStorage for retry');
-                localStorage.setItem('offlineUploads', JSON.stringify(failedUploads));
-                this.offlineUploads = failedUploads;
-                this.showNotification(`${successCount} berhasil, ${failedUploads.length} gagal. Akan coba lagi nanti.`);
+            console.log('- Failed count:', failedIds.length);
+
+            if (failedIds.length > 0) {
+                console.log('⚠️ Some uploads failed, kept in IndexedDB queue for retry');
+                this.showNotification(`${successCount} berhasil, ${failedIds.length} gagal. Akan coba lagi nanti.`);
             } else {
-                // Semua berhasil, bersihkan localStorage
-                console.log('✅ All uploads successful, clearing localStorage');
-                localStorage.removeItem('offlineUploads');
-                this.offlineUploads = [];
-                
+                console.log('✅ All uploads successful, queue cleared');
                 if (successCount > 0) {
                     this.showNotification(`Semua ${successCount} dokumen berhasil disinkronkan!`);
                     console.log('Reloading page in 2 seconds...');
@@ -230,36 +221,29 @@
                     }, 2000);
                 }
             }
-            
+
             console.log('Updated offlineUploads count:', this.offlineUploads.length);
             console.log('=== SYNC OFFLINE UPLOADS FINISHED ===');
         }
-    }" x-init="() => {
+    }" x-init="async () => {
         @if (session('success'))
             this.showNotification('{{ session('success') }}');
         @endif
         
-        // Load dan debug offline uploads (hanya untuk auditee)
+        // Load antrean offline (hanya untuk auditee)
         if (this.isAuditee) {
-            const storedUploads = localStorage.getItem('offlineUploads');
-            console.log('Stored offline uploads from localStorage:', storedUploads);
-            if (storedUploads) {
-                try {
-                    const parsedUploads = JSON.parse(storedUploads);
-                    console.log('Parsed offline uploads:', parsedUploads);
-                    this.offlineUploads = parsedUploads;
-                } catch (e) {
-                    console.error('Error parsing offline uploads:', e);
-                    localStorage.removeItem('offlineUploads');
-                    this.offlineUploads = [];
-                }
-            }
-            
+            // Migrasi data lama dari localStorage → IndexedDB (sekali saja, jika ada)
+            await offlineQueue.migrateFromLocalStorage();
+
+            // Muat daftar & jumlah dokumen dari antrean IndexedDB
+            await this.refreshQueue();
+            console.log('Loaded offline queue from IndexedDB:', this.offlineUploads);
+
             // Coba sinkronisasi jika ada data offline
             console.log('=== INITIAL SYNC CHECK ===');
-            console.log('Initial offlineUploads count:', this.offlineUploads.length);
+            console.log('Initial queue count:', this.offlineUploads.length);
             console.log('Initial isOnline:', this.isOnline);
-            
+
             if (this.offlineUploads.length > 0 && this.isOnline) {
                 console.log('Found offline uploads, scheduling initial sync...');
                 setTimeout(() => {
@@ -354,7 +338,7 @@
                                 </svg>
                                 <span x-text="isSyncing ? 'Sedang Sync...' : 'Sinkronisasi'"></span>
                             </button>
-                            <button @click="localStorage.removeItem('offlineUploads'); offlineUploads = []; showNotification('Data offline dihapus')" 
+                            <button @click="offlineQueue.clearAll(); refreshQueue(); showNotification('Data offline dihapus')"
                                 class="px-3 py-2 bg-red-600 text-white text-sm rounded-md hover:bg-red-700 flex items-center">
                                 Hapus Data Offline
                             </button>
@@ -563,4 +547,9 @@
             </div>
         </div>
     </div>
+
+    @push('scripts')
+    {{-- Helper antrean offline (IndexedDB + Background Sync) — dimuat sebelum Alpine start --}}
+    <script src="{{ asset('js/offline-queue.js') }}"></script>
+    @endpush
 </x-app-layout>

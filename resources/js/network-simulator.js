@@ -1,4 +1,4 @@
-n/**
+/**
  * Network Condition Simulator
  * Simulates 300 Kbps with random disconnections for testing
  */

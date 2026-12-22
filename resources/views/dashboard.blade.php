@@ -114,7 +114,7 @@
                         },
                         plugins: {
                             legend: {
-                                display: false
+                                display: falsef
                             },
                             tooltip: {
                                 callbacks: {

@@ -4,10 +4,10 @@ const urlsToCache = [
     '/',
     '/offline',
     '/bukti-pendukung',
-    '/css/app.css',
-    '/js/app.js',
-    '/images/icon/icon-192x192.png',
-    '/images/icon/icon-512x512.png'
+    // CSS/JS hasil build Vite di-cache runtime oleh fetch handler
+    // (path file berubah setiap build, tidak bisa di-hardcode di sini)
+    '/images/icons/icon-192x192.png',
+    '/images/icons/icon-512x512.png'
 ];
 
 // 🌐 Network Simulation State
@@ -53,19 +53,27 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // 🧠 Cache-first strategy for GET
+    // 🧠 Cache-first strategy for GET + runtime caching
+    // (hasil fetch disimpan ke cache agar bisa dipakai saat offline)
     if (request.method === 'GET') {
         event.respondWith(
-            caches.match(request).then((response) => {
-                return (
-                    response ||
-                    fetch(request).catch(() => {
-                        if (request.url.includes('/bukti-pendukung')) {
-                            return caches.match('/bukti-pendukung');
-                        }
-                        return caches.match('/offline');
-                    })
-                );
+            caches.match(request).then((cached) => {
+                if (cached) return cached;
+
+                return fetch(request).then((response) => {
+                    // Simpan hanya respons valid same-origin (CSS/JS/ikon/halaman)
+                    if (response && response.status === 200 && response.type === 'basic') {
+                        const clone = response.clone();
+                        caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+                    }
+                    return response;
+                }).catch(() => {
+                    // Offline & tidak ada di cache → fallback
+                    if (request.url.includes('/bukti-pendukung')) {
+                        return caches.match('/bukti-pendukung');
+                    }
+                    return caches.match('/offline');
+                });
             })
         );
     }
@@ -196,12 +204,117 @@ async function openDB() {
 }
 
 // 🔄 Background Sync
+// Tag 'sync-uploads' dipicu oleh reg.sync.register('sync-uploads') di offline-queue.js
+// saat pengguna menyimpan dokumen offline. Browser menembakkan event ini begitu
+// koneksi pulih — bahkan jika aplikasi/tab sudah ditutup (didukung Chromium).
 self.addEventListener('sync', (event) => {
     if (event.tag === 'sync-uploads') {
-        console.log('🔄 Sync event triggered');
-        event.waitUntil(processOfflineRequests());
+        console.log('🔄 Background Sync triggered — memproses antrean upload');
+        event.waitUntil(
+            Promise.all([
+                processUploadQueue(),      // ← antrean dokumen asli (GreenportOfflineDB)
+                processOfflineRequests(),  // ← antrean test-mode (PWAOfflineDB, fitur testing)
+            ]).catch((err) => {
+                console.error('❌ Sync gagal, browser akan mencoba ulang:', err);
+                // Throw agar browser menjadwalkan retry Background Sync otomatis
+                throw err;
+            })
+        );
     }
 });
+
+// 📤 Process antrean dokumen asli dari GreenportOfflineDB (offline-queue.js)
+// Mengirim setiap dokumen (Blob asli) ke endpoint upload, satu per satu.
+// Sukses → hapus dari antrean; Gagal → attempts++ (ditandai untuk retry).
+async function processUploadQueue() {
+    const db = await openUploadDB();
+    const store = db.transaction('uploads', 'readonly').objectStore('uploads');
+    const all = await new Promise((resolve, reject) => {
+        const req = store.getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+
+    const items = all.filter((i) => i.status === 'pending')
+                     .sort((a, b) => a.createdAt - b.createdAt);
+    console.log(`📤 [upload-queue] ${items.length} dokumen menunggu sinkronisasi`);
+
+    let failedCount = 0;
+    for (const item of items) {
+        try {
+            const fd = new FormData();
+            if (item.csrf) fd.append('_token', item.csrf);
+            fd.append('temuan_id', item.temuan_id);
+            fd.append('nama_dokumen', item.nama_dokumen);
+            fd.append('file', item.file, item.filename);
+
+            const res = await fetch(item.url, {
+                method: 'POST',
+                body: fd,
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            });
+
+            if (res.ok) {
+                await deleteUploadItem(item.id);
+                console.log('✅ [upload-queue] Tersinkron:', item.nama_dokumen);
+            } else {
+                await markUploadFailed(item.id);
+                failedCount++;
+                console.warn(`❌ [upload-queue] Ditolak server (${res.status}):`, item.nama_dokumen);
+            }
+        } catch (err) {
+            await markUploadFailed(item.id);
+            failedCount++;
+            console.warn('❌ [upload-queue] Gagal (jaringan?):', item.nama_dokumen, err);
+        }
+    }
+
+    // Jika masih ada yang gagal, lempar error agar Background Sync
+    // dijadwalkan ulang oleh browser (retry otomatis).
+    if (failedCount > 0) {
+        throw new Error(`${failedCount} upload gagal saat sync`);
+    }
+}
+
+// 🏦 Open IndexedDB antrean dokumen (GreenportOfflineDB dari offline-queue.js)
+function openUploadDB() {
+    return new Promise((resolve, reject) => {
+        const request = indexedDB.open('GreenportOfflineDB', 1);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+}
+
+async function deleteUploadItem(id) {
+    const db = await openUploadDB();
+    const store = db.transaction('uploads', 'readwrite').objectStore('uploads');
+    return new Promise((resolve, reject) => {
+        const req = store.delete(id);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function markUploadFailed(id) {
+    const db = await openUploadDB();
+    const store = db.transaction('uploads', 'readwrite').objectStore('uploads');
+    return new Promise((resolve, reject) => {
+        const req = store.get(id);
+        req.onsuccess = () => {
+            const item = req.result;
+            if (item) {
+                item.attempts = (item.attempts || 0) + 1;
+                item.lastErrorAt = Date.now();
+                const put = store.put(item);
+                put.onsuccess = () => resolve();
+                put.onerror = () => reject(put.error);
+            } else {
+                resolve();
+            }
+        };
+        req.onerror = () => reject(req.error);
+    });
+}
 
 // 🚀 Process offline queue when back online — FIXED: pakai native IndexedDB API
 async function processOfflineRequests() {
