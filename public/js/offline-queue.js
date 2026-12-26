@@ -11,7 +11,7 @@
  *     - offlineQueue.save(file, meta)
  *     - offlineQueue.pending()
  *     - offlineQueue.remove(id) / markFailed(id) / clearAll()
- *     - offlineQueue.migrateFromLocalStorage()
+ *     - offlineQueue.cleanupLegacyStorage()
  *
  *  DB   : GreenportOfflineDB (v1)
  *  Store: 'uploads' (keyPath: 'id', index: createdAt, status)
@@ -65,6 +65,29 @@
         SYNC_TAG,
 
         /**
+         * ★ P3: Hitung SHA-256 file di browser SEBELUM sinkronisasi.
+         * Hash ini disimpan bersama blob di IndexedDB dan dikirim ke server
+         * untuk dibandingkan dengan hash yang dihitung server setelah file
+         * diterima — bukti integritas dokumen end-to-end.
+         *
+         * @param {Blob|File} file
+         * @returns {Promise<string|null>} hex sha256, atau null jika WebCrypto tidak tersedia
+         */
+        async computeSha256(file) {
+            try {
+                if (!window.crypto || !crypto.subtle) return null; // non-HTTPS/non-secure context
+                const buf = await file.arrayBuffer();
+                const digest = await crypto.subtle.digest('SHA-256', buf);
+                return [...new Uint8Array(digest)]
+                    .map((b) => b.toString(16).padStart(2, '0'))
+                    .join('');
+            } catch (e) {
+                console.warn('[offline-queue] Gagal menghitung SHA-256:', e);
+                return null;
+            }
+        },
+
+        /**
          * Simpan file (Blob asli, tanpa konversi base64) ke antrean,
          * lalu daftarkan Background Sync.
          *
@@ -73,9 +96,15 @@
          * @returns {Promise<string>}    id item antrean
          */
         async save(file, meta) {
+            // ★ P3: hash dihitung SEBELUM file masuk antrean (bukti "sebelum sinkronisasi")
+            const hashClient = await this.computeSha256(file);
+            console.log('[offline-queue] SHA-256 (client, sebelum sinkronisasi):',
+                hashClient ? hashClient : 'tidak tersedia (secure context?)', '-', meta.nama_dokumen);
+
             const item = {
                 id: crypto.randomUUID(),
                 file: file, // Blob asli — inilah keunggulan IndexedDB dibanding localStorage
+                hash_client: hashClient, // ★ P3: hash client-side
                 temuan_id: meta.temuan_id,
                 nama_dokumen: meta.nama_dokumen,
                 filename: meta.filename || file.name,
@@ -161,6 +190,9 @@
             if (!item) return;
             item.attempts = (item.attempts || 0) + 1;
             item.lastErrorAt = Date.now();
+            // ★ Lepas klaim — kalau tidak, item "terkunci" dan tidak pernah
+            //   diproses ulang oleh siklus sync berikutnya.
+            delete item.syncingAt;
             // Item yang gagal berulang (mis. CSRF basi / validasi selalu menolak)
             // tidak boleh menyumbat antrean selamanya — tandai 'failed'
             // agar berhenti dari siklus retry otomatis.
@@ -196,15 +228,18 @@
 
         /**
          ★ Pulihkan item 'failed' → 'pending' (reset counter).
-         Dipanggil saat sync dimulai: item yang pernah gagal karena bug lama
-         (counter naik saat offline) diadili ulang, bukan dibuang permanen.
+         Hanya item yang gagalnya sudah lama (> maxAgeMs) yang dipulihkan,
+         supaya file yang MEMANG permanen ditolak server (mis. 422) tidak
+         dicoba ulang tanpa henti oleh auto-sync tiap 5 detik.
          */
-        async resetFailed() {
+        async resetFailed(maxAgeMs = 300000) {
             const store = await tx(STORE, 'readwrite');
             const all = await requestToPromise(store.getAll());
             let restored = 0;
             for (const item of all) {
                 if (item.status === 'failed') {
+                    const lastErr = item.lastErrorAt || 0;
+                    if (Date.now() - lastErr < maxAgeMs) continue; // masih "panas", biarkan
                     item.status = 'pending';
                     item.attempts = 0;
                     delete item.syncingAt;
@@ -219,55 +254,23 @@
         },
 
         /**
-         * Migrasi data lama dari localStorage ('offlineUploads', format base64)
-         * ke IndexedDB — agar data yang tersimpan sebelum revisi tidak hilang.
+         * ★ Bersihkan sisa data sistem lama dari localStorage ('offlineUploads').
+         * Data lama (base64) TIDAK dimigrasi lagi — sistem kini sepenuhnya
+         * memakai IndexedDB. Sisa key hanya dibuang agar tidak memakan kuota
+         * storage dan tidak membingungkan audit.
          */
-        async migrateFromLocalStorage() {
-            const raw = localStorage.getItem('offlineUploads');
-            if (!raw) return 0;
-
-            let old;
+        async cleanupLegacyStorage() {
             try {
-                old = JSON.parse(raw);
-            } catch (e) {
-                localStorage.removeItem('offlineUploads');
-                return 0;
-            }
-            if (!Array.isArray(old) || old.length === 0) {
-                localStorage.removeItem('offlineUploads');
-                return 0;
-            }
-
-            let migrated = 0;
-            for (const u of old) {
-                try {
-                    const blob = this._dataURLtoBlob(u.fileData, u.filetype);
-                    await this.save(blob, {
-                        nama_dokumen: u.nama_dokumen,
-                        temuan_id: u.temuan_id,
-                        filename: u.filename,
-                        filetype: u.filetype,
-                        url: u.url || (window.location.origin + '/bukti-pendukung'),
-                        csrf: u.csrf || document.querySelector('meta[name="csrf-token"]')?.content,
-                    });
-                    migrated++;
-                } catch (e) {
-                    console.warn('[offline-queue] Gagal migrasi item lama:', u.nama_dokumen, e);
+                const raw = localStorage.getItem('offlineUploads');
+                if (raw !== null) {
+                    localStorage.removeItem('offlineUploads');
+                    console.warn('[offline-queue] Sisa data lama di localStorage (offlineUploads) dihapus. ' +
+                        'Gunakan IndexedDB — data lama yang belum terkirim tidak dipulihkan.');
                 }
+            } catch (e) {
+                /* localStorage bisa diblokir (privacy mode) — abaikan, sistem utama tetap IndexedDB */
             }
-            localStorage.removeItem('offlineUploads');
-            console.log(`[offline-queue] Migrasi localStorage → IndexedDB: ${migrated} item`);
-            return migrated;
-        },
-
-        /** Konversi dataURL (format lama localStorage) → Blob */
-        _dataURLtoBlob(dataurl, mimeType) {
-            const arr = dataurl.split(',');
-            const bstr = atob(arr[1]);
-            let n = bstr.length;
-            const u8arr = new Uint8Array(n);
-            while (n--) { u8arr[n] = bstr.charCodeAt(n); }
-            return new Blob([u8arr], { type: mimeType });
+            return true;
         },
     };
 

@@ -151,14 +151,14 @@ class PWAOfflineTester {
                 status: response.status,
                 responseTime: endTime - startTime,
                 data: await response.json().catch(() => ({})),
-                localStorage: this.getLocalStorageData()
+                offlineData: await this.getOfflineData()
             };
         } catch (error) {
             return {
                 success: false,
                 error: error.message,
                 responseTime: performance.now() - startTime,
-                localStorage: this.getLocalStorageData()
+                offlineData: await this.getOfflineData()
             };
         }
     }
@@ -199,30 +199,57 @@ class PWAOfflineTester {
         });
     }
 
-    // Get local storage data for offline scenarios
-    getLocalStorageData() {
+    // Snapshot penyimpanan offline — sepenuhnya dari IndexedDB (konsisten dengan sistem produksi)
+    async getOfflineData() {
         try {
+            const uploads = await this.readStore('GreenportOfflineDB', 'uploads');
+            const testRequests = await this.readStore('PWAOfflineDB', 'offlineRequests');
             return {
-                indexedDB: this.getIndexedDBData(),
-                localStorage: { ...localStorage },
-                sessionStorage: { ...sessionStorage }
+                indexedDB: {
+                    greenport: { dbName: 'GreenportOfflineDB', store: 'uploads', count: uploads.length, items: uploads },
+                    testMode: { dbName: 'PWAOfflineDB', store: 'offlineRequests', count: testRequests.length, items: testRequests },
+                },
             };
         } catch (error) {
             return { error: error.message };
         }
     }
 
-    // IndexedDB helper
-    getIndexedDBData() {
-        // This would need to be implemented based on your PWA's IndexedDB structure
+    // Baca seluruh isi satu object store (metadata; blob dikecualikan agar ringan)
+    readStore(dbName, storeName) {
         return new Promise((resolve) => {
-            const request = indexedDB.open('PWAOfflineDB', 1);
+            const request = indexedDB.open(dbName, 1);
             request.onsuccess = () => {
                 const db = request.result;
-                // Query your specific object stores
-                resolve({ dbName: db.name, version: db.version });
+                if (!db.objectStoreNames.contains(storeName)) {
+                    db.close();
+                    return resolve([]);
+                }
+                try {
+                    const tx = db.transaction(storeName, 'readonly');
+                    const store = tx.objectStore(storeName);
+                    const getAll = store.getAll();
+                    getAll.onsuccess = () => {
+                        db.close();
+                        resolve((getAll.result || []).map((item) => {
+                            const { file, ...meta } = item; // blob asli dikecualikan dari snapshot
+                            return { ...meta, fileSize: file ? file.size : null, fileType: file ? file.type : null };
+                        }));
+                    };
+                    getAll.onerror = () => {
+                        db.close();
+                        resolve([]);
+                    };
+                } catch (e) {
+                    db.close();
+                    resolve([]);
+                }
             };
-            request.onerror = () => resolve({ error: 'IndexedDB access failed' });
+            request.onerror = () => resolve([]);
+            request.onupgradeneeded = () => {
+                // Snapshot read-only — jangan buat DB/store dari sini
+                request.transaction.abort();
+            };
         });
     }
 
@@ -366,7 +393,7 @@ class NetworkSimulator {
 class DataIntegrityChecker {
     async validate(submissionResult) {
         try {
-            const localData = submissionResult.localStorage;
+            const localData = submissionResult.offlineData;
             const serverData = await this.fetchServerData(submissionResult);
 
             // Calculate SHA-256 hashes

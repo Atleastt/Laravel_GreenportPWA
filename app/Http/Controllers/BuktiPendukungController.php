@@ -43,10 +43,45 @@ class BuktiPendukungController extends Controller
 
         $filePath = $request->file('file')->store('public/bukti_pendukung');
 
+        // ★ P3 — Integritas dokumen (checksum SHA-256 end-to-end):
+        // server menghitung hash file SETELAH diterima (bukti "sesudah sinkronisasi"),
+        // lalu membandingkannya dengan hash_client dari browser
+        // (dihitung SAAT file masuk antrean offline = bukti "sebelum sinkronisasi").
+        $hashServer = hash_file('sha256', $request->file('file')->getRealPath());
+        $hashClient = $request->input('hash_client'); // null untuk upload online biasa
+
+        if ($hashClient && hash_equals(strtolower($hashClient), $hashServer)) {
+            $integrityStatus = 'verified';   // hash sama → integritas terjaga
+        } elseif ($hashClient && !hash_equals(strtolower($hashClient), $hashServer)) {
+            $integrityStatus = 'mismatch';   // hash beda → data berubah di perjalanan
+        } else {
+            $integrityStatus = 'unverified'; // upload online biasa (tanpa hash client)
+        }
+
+        logger()->info('[bukti-pendukung] Verifikasi integritas SHA-256', [
+            'nama' => $request->nama_dokumen,
+            'hash_client' => $hashClient,
+            'hash_server' => $hashServer,
+            'integrity_status' => $integrityStatus,
+        ]);
+
+        // ★ P3: mismatch = dokumen berubah di perjalanan → ditolak, tidak disimpan
+        if ($integrityStatus === 'mismatch') {
+            Storage::delete($filePath);
+            return response()->json([
+                'success' => false,
+                'message' => 'Integritas dokumen gagal diverifikasi (hash mismatch). Dokumen ditolak.',
+                'error' => 'integrity_mismatch',
+            ], 422);
+        }
+
         $bukti = Bukti::create([
             'temuan_id' => $request->temuan_id,
             'nama_dokumen' => $request->nama_dokumen,
             'file_path' => $filePath,
+            'hash_client' => $hashClient,          // ★ P3
+            'checksum_sha256' => $hashServer,      // ★ P3
+            'integrity_status' => $integrityStatus, // ★ P3
             'pengguna_unggah_id' => Auth::id(),
             'status' => 'menunggu verifikasi',
         ]);
@@ -58,6 +93,17 @@ class BuktiPendukungController extends Controller
                 'success' => true,
                 'message' => 'Dokumen berhasil diunggah.',
                 'id' => $bukti->id,
+                // ★ P3: hasil verifikasi dikembalikan agar tercatat di console sinkronisasi
+                'integrity' => [
+                    'status' => $integrityStatus,
+                    'hash_server' => $hashServer,
+                    'hash_match' => $integrityStatus === 'verified',
+                    // Nama file asli + nama file tersimpan di storage —
+                    // memudarkan inspeksi request di DevTools saat demo
+                    'nama_dokumen' => $request->nama_dokumen,
+                    'filename' => $request->file('file')->getClientOriginalName(),
+                    'file_path' => $filePath,
+                ],
             ], 201);
         }
 
@@ -91,6 +137,8 @@ class BuktiPendukungController extends Controller
      */
     public function destroy(string $id)
     {
+        logger()->info('[bukti-pendukung] DELETE masuk', ['id' => $id, 'ajax' => request()->hasHeader('X-Requested-With')]);
+
         $bukti = Bukti::findOrFail($id);
 
         // Otorisasi: hanya pemilik dokumen atau Auditor yang boleh menghapus

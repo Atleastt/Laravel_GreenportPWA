@@ -53,6 +53,12 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
     const { request } = event;
 
+    // ★ Health check (/up) TIDAK boleh disentuh SW/cache — dipakai probe
+    //   koneksi oleh halaman; harus selalu langsung ke network.
+    if (new URL(request.url).pathname === '/up') {
+        return;
+    }
+
     // 🔄 Handle network simulation test requests
     if (request.headers.get('X-Test-Mode') === 'true') {
         event.respondWith(handleTestRequest(request));
@@ -85,28 +91,49 @@ self.addEventListener('fetch', (event) => {
     }
 
     if (request.method === 'GET') {
-        event.respondWith(
-            caches.match(request).then((cached) => {
-                if (cached) return cached;
+        // ★ CSS/JS (hash build Vite): network-first — online selalu pakai versi
+        //   terbaru (mencegah JS/CSS lama nyangkut di cache), offline fallback
+        //   ke cache. Font & gambar tetap cache-first + runtime cache.
+        const isCode = /\.(css|js)(\?|$)/.test(request.url) || request.url.includes('/build/');
 
-                return fetch(request).then((response) => {
-                    // Simpan hanya respons valid same-origin (CSS/JS/ikon/halaman)
-                    if (response && response.status === 200 && response.type === 'basic') {
-                        const clone = response.clone();
-                        caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+        event.respondWith(
+            (async () => {
+                try {
+                    if (isCode) {
+                        // Network-first untuk CSS/JS
+                        const fresh = await fetch(request);
+                        if (fresh && fresh.status === 200 && fresh.type === 'basic') {
+                            const cache = await caches.open(CACHE_NAME);
+                            cache.put(request, fresh.clone());
+                        }
+                        return fresh;
                     }
-                    return response;
-                }).catch(() => {
-                    // Offline & tidak ada di cache:
+
+                    // Cache-first untuk font/gambar/aset lain
+                    const cached = await caches.match(request);
+                    if (cached) return cached;
+
+                    const fresh = await fetch(request);
+                    if (fresh && fresh.status === 200 && fresh.type === 'basic') {
+                        const cache = await caches.open(CACHE_NAME);
+                        cache.put(request, fresh.clone());
+                    }
+                    return fresh;
+                } catch (err) {
+                    // Offline: coba cache dulu sebelum menyerah
+                    const cached = await caches.match(request);
+                    if (cached) return cached;
+
+                    // Tidak ada di cache:
                     // - Navigasi → fallback halaman cache /offline
-                    // - Aset (CSS/JS/ikon) → jangan kasih HTML (menipu browser);
-                    //   balas error supaya <img>/<link> gagal dengan jelas
+                    // - Aset → balas error, jangan HTML (menipu browser)
                     if (request.mode === 'navigate') {
-                        return caches.match('/offline');
+                        const offlinePage = await caches.match('/offline');
+                        return offlinePage || new Response('', { status: 504 });
                     }
                     return new Response('', { status: 504, statusText: 'Offline' });
-                });
-            })
+                }
+            })()
         );
     }
 });
@@ -274,7 +301,8 @@ async function processUploadQueue() {
     console.log(`📤 [upload-queue] ${items.length} dokumen menunggu sinkronisasi`);
 
     let failedCount = 0;
-    let csrfExpired = false;
+    let networkFailed = false;
+    let successCount = 0;
     for (const item of items) {
         try {
             // Klaim item dulu supaya halaman tidak ikut memproses item yang sama
@@ -285,23 +313,48 @@ async function processUploadQueue() {
             fd.append('temuan_id', item.temuan_id);
             fd.append('nama_dokumen', item.nama_dokumen);
             fd.append('file', item.file, item.filename);
+            // ★ P3: hash yang dihitung browser saat file masuk antrean
+            if (item.hash_client) fd.append('hash_client', item.hash_client);
 
-            const res = await fetch(item.url, {
+            let res = await fetch(item.url, {
                 method: 'POST',
                 body: fd,
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
             });
 
+            // ★ 419 = CSRF basi (token disimpan saat offline). Ambil token segar
+            //   dari server (GET /csrf-token tidak butuh CSRF) lalu coba 1x lagi —
+            //   jadi dokumen bisa tersinkron walau tab ditutup selamanya.
+            if (res.status === 419) {
+                console.warn('⚠️ [upload-queue] CSRF expired, ambil token segar...');
+                try {
+                    const tokenRes = await fetch('/csrf-token', { cache: 'no-store' });
+                    if (tokenRes.ok) {
+                        const data = await tokenRes.json();
+                        fd.set('_token', data.token);
+                        res = await fetch(item.url, {
+                            method: 'POST',
+                            body: fd,
+                            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                        });
+                    }
+                } catch (e) { /* token tidak terjangkau — biarkan gagal normal */ }
+            }
+
             if (res.ok) {
                 await deleteUploadItem(item.id);
-                console.log('✅ [upload-queue] Tersinkron:', item.nama_dokumen);
-            } else if (res.status === 419) {
-                // CSRF basi: halaman harus mengambil token segar & mencoba ulang.
-                // Jangan biarkan item tersangkut di siklus 419 tanpa akhir.
-                csrfExpired = true;
-                await markUploadFailed(item.id);
-                failedCount++;
-                console.warn(`⚠️ [upload-queue] CSRF expired (419):`, item.nama_dokumen);
+                successCount++;
+                // ★ P3: laporkan hasil verifikasi integritas dari server
+                let integritas = '(tanpa hash client)';
+                try {
+                    const j = await res.clone().json();
+                    if (j.integrity) {
+                        integritas = j.integrity.status === 'verified'
+                            ? `TERVERIFIKASI ✓ (hash client = server: ${j.integrity.hash_server?.slice(0, 16)}…)`
+                            : `status: ${j.integrity.status}`;
+                    }
+                } catch (e) { /* response bukan JSON — abaikan */ }
+                console.log('✅ [upload-queue] Tersinkron:', item.nama_dokumen, '| Integritas SHA-256:', integritas);
             } else {
                 await markUploadFailed(item.id);
                 failedCount++;
@@ -311,14 +364,23 @@ async function processUploadQueue() {
             // ★ Fix: error jaringan (offline) tidak dihitung attempt — item tetap
             // 'pending' dan otomatis dicoba lagi saat koneksi pulih.
             await clearUploadClaim(item.id);
-            failedCount++;
+            networkFailed = true;
             console.warn('❌ [upload-queue] Gagal (jaringan?):', item.nama_dokumen, err);
         }
     }
 
-    // Minta tab yang terbuka mengambil token CSRF segar lalu sync ulang
-    if (csrfExpired) {
-        await notifyClients({ type: 'CSRF_EXPIRED' });
+    // ★ Beri tahu tab yang terbuka bahwa ada dokumen baru masuk DB —
+    //   supaya halaman reload otomatis (menampilkan daftar resmi terbaru).
+    if (successCount > 0) {
+        await notifyClients({ type: 'UPLOADS_SYNCED', count: successCount });
+    }
+
+    // ★ Hanya lempar error (→ browser menjadwalkan retry Background Sync)
+    //   kalau kegagalannya karena JARINGAN. Penolakan server (419/422) jangan
+    //   dipakai untuk trigger retry tanpa akhir — item tetap di antrean dan
+    //   akan diproses siklus berikutnya.
+    if (networkFailed && failedCount === 0) {
+        throw new Error('Semua upload gagal karena jaringan');
     }
 
     // Jika masih ada yang gagal, lempar error agar Background Sync
