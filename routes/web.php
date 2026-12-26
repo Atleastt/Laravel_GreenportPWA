@@ -92,6 +92,12 @@ Route::middleware([
     // Rute untuk bukti pendukung
     Route::resource('bukti-pendukung', BuktiPendukungController::class);
 
+    // Token CSRF segar untuk sinkronisasi upload offline
+    // (token yang disimpan saat offline bisa basi → 419, sinkronisasi perlu refresh)
+    Route::get('/csrf-token', function () {
+        return response()->json(['token' => csrf_token()]);
+    })->name('csrf.token');
+
     // Rute untuk notifikasi
     Route::get('/notifications', [NotificationController::class, 'index'])->name('notifications.index');
     Route::post('/notifications/{notification}/read', [NotificationController::class, 'markAsRead'])->name('notifications.read');

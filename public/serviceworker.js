@@ -1,5 +1,7 @@
 // ✅ GreenPort PWA Service Worker with Offline Upload & Network Simulation
-const CACHE_NAME = 'greenport-pwa-v1';
+// ★ Naikkan versi setiap kali pola HTML/aset/JS berubah — activate akan menghapus
+//   cache versi lama (termasuk salinan offline-queue.js / halaman yang stale).
+const CACHE_NAME = 'greenport-pwa-v3';
 const urlsToCache = [
     '/',
     '/offline',
@@ -23,6 +25,8 @@ self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(CACHE_NAME).then((cache) => cache.addAll(urlsToCache))
     );
+    // ★ Aktifkan SW baru segera (jangan tunggu tab lama ditutup)
+    self.skipWaiting();
     console.log('✅ Service Worker installed');
 });
 
@@ -41,6 +45,8 @@ self.addEventListener('activate', (event) => {
         })
     );
     console.log('✅ Service Worker activated');
+    // ★ Kontrol langsung semua tab yang terbuka dengan SW baru
+    self.clients.claim();
 });
 
 // 📦 FETCH: Handle caching + network simulation
@@ -53,8 +59,31 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // 🧠 Cache-first strategy for GET + runtime caching
-    // (hasil fetch disimpan ke cache agar bisa dipakai saat offline)
+    // 🧠 Cache-first untuk aset (CSS/JS/ikon), network-first untuk halaman (navigasi)
+    if (request.mode === 'navigate') {
+        // ★ Fix: halaman TIDAK boleh cache-first — kalau iya, saat offline yang
+        // tampil adalah salinan HTML lama (data upload terbaru tidak muncul).
+        // Network-first: coba server dulu (selalu segar), fallback ke cache saat offline.
+        event.respondWith(
+            fetch(request).then((response) => {
+                if (response && response.status === 200 && response.type === 'basic') {
+                    const clone = response.clone();
+                    caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+                }
+                return response;
+            }).catch(() => {
+                return caches.match(request).then((cached) => {
+                    if (cached) return cached;
+                    if (request.url.includes('/bukti-pendukung')) {
+                        return caches.match('/bukti-pendukung');
+                    }
+                    return caches.match('/offline');
+                });
+            })
+        );
+        return;
+    }
+
     if (request.method === 'GET') {
         event.respondWith(
             caches.match(request).then((cached) => {
@@ -68,11 +97,14 @@ self.addEventListener('fetch', (event) => {
                     }
                     return response;
                 }).catch(() => {
-                    // Offline & tidak ada di cache → fallback
-                    if (request.url.includes('/bukti-pendukung')) {
-                        return caches.match('/bukti-pendukung');
+                    // Offline & tidak ada di cache:
+                    // - Navigasi → fallback halaman cache /offline
+                    // - Aset (CSS/JS/ikon) → jangan kasih HTML (menipu browser);
+                    //   balas error supaya <img>/<link> gagal dengan jelas
+                    if (request.mode === 'navigate') {
+                        return caches.match('/offline');
                     }
-                    return caches.match('/offline');
+                    return new Response('', { status: 504, statusText: 'Offline' });
                 });
             })
         );
@@ -236,12 +268,18 @@ async function processUploadQueue() {
     });
 
     const items = all.filter((i) => i.status === 'pending')
+                     // Skip item yang sedang diproses halaman (klaim 60 detik)
+                     .filter((i) => !i.syncingAt || Date.now() - i.syncingAt > 60000)
                      .sort((a, b) => a.createdAt - b.createdAt);
     console.log(`📤 [upload-queue] ${items.length} dokumen menunggu sinkronisasi`);
 
     let failedCount = 0;
+    let csrfExpired = false;
     for (const item of items) {
         try {
+            // Klaim item dulu supaya halaman tidak ikut memproses item yang sama
+            await claimUploadItem(item.id);
+
             const fd = new FormData();
             if (item.csrf) fd.append('_token', item.csrf);
             fd.append('temuan_id', item.temuan_id);
@@ -257,16 +295,30 @@ async function processUploadQueue() {
             if (res.ok) {
                 await deleteUploadItem(item.id);
                 console.log('✅ [upload-queue] Tersinkron:', item.nama_dokumen);
+            } else if (res.status === 419) {
+                // CSRF basi: halaman harus mengambil token segar & mencoba ulang.
+                // Jangan biarkan item tersangkut di siklus 419 tanpa akhir.
+                csrfExpired = true;
+                await markUploadFailed(item.id);
+                failedCount++;
+                console.warn(`⚠️ [upload-queue] CSRF expired (419):`, item.nama_dokumen);
             } else {
                 await markUploadFailed(item.id);
                 failedCount++;
                 console.warn(`❌ [upload-queue] Ditolak server (${res.status}):`, item.nama_dokumen);
             }
         } catch (err) {
-            await markUploadFailed(item.id);
+            // ★ Fix: error jaringan (offline) tidak dihitung attempt — item tetap
+            // 'pending' dan otomatis dicoba lagi saat koneksi pulih.
+            await clearUploadClaim(item.id);
             failedCount++;
             console.warn('❌ [upload-queue] Gagal (jaringan?):', item.nama_dokumen, err);
         }
+    }
+
+    // Minta tab yang terbuka mengambil token CSRF segar lalu sync ulang
+    if (csrfExpired) {
+        await notifyClients({ type: 'CSRF_EXPIRED' });
     }
 
     // Jika masih ada yang gagal, lempar error agar Background Sync
@@ -280,9 +332,26 @@ async function processUploadQueue() {
 function openUploadDB() {
     return new Promise((resolve, reject) => {
         const request = indexedDB.open('GreenportOfflineDB', 1);
+        // ★ Fix: tanpa onupgradeneeded, kalau SW membuka DB sebelum halaman
+        // pernah membuatnya, store 'uploads' tidak ada → getAll exception →
+        // sync gagal terus (stuck).
+        request.onupgradeneeded = (event) => {
+            const db = event.target.result;
+            if (!db.objectStoreNames.contains('uploads')) {
+                const store = db.createObjectStore('uploads', { keyPath: 'id' });
+                store.createIndex('createdAt', 'createdAt');
+                store.createIndex('status', 'status');
+            }
+        };
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
     });
+}
+
+// ★ Kirim pesan ke semua tab terbuka (mis. minta halaman sync ulang dengan token segar)
+async function notifyClients(message) {
+    const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    clientList.forEach((client) => client.postMessage(message));
 }
 
 async function deleteUploadItem(id) {
@@ -305,6 +374,10 @@ async function markUploadFailed(id) {
             if (item) {
                 item.attempts = (item.attempts || 0) + 1;
                 item.lastErrorAt = Date.now();
+                delete item.syncingAt; // lepas klaim
+                // Cap retry: setelah 10x gagal, tandai 'failed' agar berhenti
+                // dari siklus Background Sync yang tak berujung (stuck).
+                if (item.attempts >= 10) item.status = 'failed';
                 const put = store.put(item);
                 put.onsuccess = () => resolve();
                 put.onerror = () => reject(put.error);
@@ -316,6 +389,47 @@ async function markUploadFailed(id) {
     });
 }
 
+// ★ Klaim item sebelum dikirim (syncingAt) — cegah SW & halaman upload dobel
+async function claimUploadItem(id) {
+    const db = await openUploadDB();
+    const store = db.transaction('uploads', 'readwrite').objectStore('uploads');
+    return new Promise((resolve, reject) => {
+        const req = store.get(id);
+        req.onsuccess = () => {
+            const item = req.result;
+            if (item) {
+                item.syncingAt = Date.now();
+                const put = store.put(item);
+                put.onsuccess = () => resolve();
+                put.onerror = () => reject(put.error);
+            } else {
+                resolve();
+            }
+        };
+        req.onerror = () => reject(req.error);
+    });
+}
+
+// ★ Lepas klaim tanpa menghitung attempt (dipakai saat error jaringan)
+async function clearUploadClaim(id) {
+    const db = await openUploadDB();
+    const store = db.transaction('uploads', 'readwrite').objectStore('uploads');
+    return new Promise((resolve, reject) => {
+        const req = store.get(id);
+        req.onsuccess = () => {
+            const item = req.result;
+            if (item) {
+                delete item.syncingAt;
+                const put = store.put(item);
+                put.onsuccess = () => resolve();
+                put.onerror = () => reject(put.error);
+            } else {
+                resolve();
+            }
+        };
+        req.onerror = () => reject(req.error);
+    });
+}
 // 🚀 Process offline queue when back online — FIXED: pakai native IndexedDB API
 async function processOfflineRequests() {
     return new Promise(async (resolve, reject) => {

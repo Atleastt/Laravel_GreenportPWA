@@ -1,4 +1,7 @@
 <x-app-layout>
+    <!-- Peta temuan_id → kode_temuan untuk baris dokumen offline (di luar x-data
+         supaya tanda kutip JSON tidak merusak atribut x-data) -->
+    <script>window.temuanKodes = @json($temuans->pluck('kode_temuan', 'id'));</script>
     <div x-data="{
         uploadModalOpen: false,
         deleteModalOpen: false,
@@ -7,6 +10,8 @@
         baseUrl: '{{ url('bukti-pendukung') }}',
         // Array metadata dokumen di antrean offline (IndexedDB) — diisi via refreshQueue()
         offlineUploads: [],
+        // Peta temuan_id → kode_temuan (diisi dari window.temuanKodes, lihat script di bawah)
+        temuanKodes: window.temuanKodes || {},
         // State untuk sync
         isSyncing: false,
         // Status online/offline (hanya untuk auditee)
@@ -25,10 +30,19 @@
         // Refresh daftar & jumlah dokumen di antrean IndexedDB (untuk UI)
         async refreshQueue() {
             if (!this.isAuditee || typeof offlineQueue === 'undefined') return;
-            const items = await offlineQueue.pending();
-            // Simpan metadata saja (tanpa blob) untuk keperluan tampilan
-            this.offlineUploads = items.map(({ id, nama_dokumen, filename, filetype, temuan_id, createdAt, attempts }) =>
-                ({ id, nama_dokumen, filename, filetype, temuan_id, createdAt, attempts }));
+            try {
+                // Tampilkan pending + failed, tapi tetap ada indikator statusnya.
+                // Fallback ke pending() jika JS versi lama (belum punya list()).
+                const items = typeof offlineQueue.list === 'function'
+                    ? await offlineQueue.list()
+                    : await offlineQueue.pending();
+                // Simpan metadata saja (tanpa blob) untuk keperluan tampilan
+                this.offlineUploads = items.map(({ id, nama_dokumen, filename, filetype, temuan_id, createdAt, attempts, status }) =>
+                    ({ id, nama_dokumen, filename, filetype, temuan_id, createdAt, attempts, status }));
+            } catch (e) {
+                console.error('refreshQueue gagal:', e);
+                this.offlineUploads = [];
+            }
         },
         // Simpan data form offline ke antrean IndexedDB (hanya untuk auditee)
         // + daftarkan Background Sync agar terkirim otomatis saat online
@@ -112,7 +126,12 @@
                 console.log('Offline sync not available for non-auditee users');
                 return;
             }
-            
+            // ★ Guard: cegah sync bertumpuk (interval 30s + event online + focus)
+            if (this.isSyncing) {
+                console.log('SYNC SKIPPED - already syncing');
+                return;
+            }
+
             console.log('=== SYNC OFFLINE UPLOADS STARTED ===');
             console.log('isOnline:', this.isOnline);
             console.log('simulateOffline:', this.simulateOffline);
@@ -125,6 +144,8 @@
             }
 
             // Ambil antrean dari IndexedDB (berisi Blob file asli)
+            // ★ Pulihkan dulu item 'failed' supaya diadili ulang saat online
+            await offlineQueue.resetFailed();
             const uploads = await offlineQueue.pending();
             if (!uploads.length) {
                 await this.refreshQueue();
@@ -143,14 +164,9 @@
                 for (let i = 0; i < uploads.length; i++) {
                     const u = uploads[i];
                     console.log(`--- Processing upload ${i + 1}/${uploads.length} ---`);
-                    console.log('Upload data:', {
-                        nama_dokumen: u.nama_dokumen,
-                        temuan_id: u.temuan_id,
-                        filename: u.filename,
-                        filetype: u.filetype,
-                        createdAt: u.createdAt,
-                        attempts: u.attempts
-                    });
+
+                    // Klaim item supaya Service Worker tidak ikut memproses item yang sama
+                    await offlineQueue.markSyncing(u.id);
 
                     try {
                         const fd = new FormData();
@@ -161,13 +177,32 @@
 
                         console.log('Sending POST request to:', u.url || '{{ route('bukti-pendukung.store') }}');
 
-                        const response = await fetch(u.url || '{{ route('bukti-pendukung.store') }}', {
+                        let response = await fetch(u.url || '{{ route('bukti-pendukung.store') }}', {
                             method: 'POST',
                             body: fd,
                             headers: {
                                 'X-Requested-With': 'XMLHttpRequest'
                             }
                         });
+
+                        // ★ Fix bug stuck: 419 = CSRF token basi (disimpan saat offline,
+                        // sesi berikutnya token berubah). Ambil token segar lalu coba 1x lagi.
+                        if (response.status === 419) {
+                            console.warn('⚠️ CSRF expired (419), mengambil token segar...');
+                            const tokenRes = await fetch('{{ route('csrf.token') }}', {
+                                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                cache: 'no-store',
+                            });
+                            if (tokenRes.ok) {
+                                const data = await tokenRes.json();
+                                fd.set('_token', data.token);
+                                response = await fetch(u.url || '{{ route('bukti-pendukung.store') }}', {
+                                    method: 'POST',
+                                    body: fd,
+                                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                                });
+                            }
+                        }
 
                         console.log('Response status:', response.status);
                         console.log('Response ok:', response.ok);
@@ -192,7 +227,10 @@
                         }
                     } catch (e) {
                         console.error('❌ Upload ERROR for:', u.nama_dokumen, 'Error:', e);
-                        await offlineQueue.markFailed(u.id);
+                        // ★ Fix: error jaringan (offline) TIDAK dihitung attempt —
+                        // biarkan status tetap 'pending' agar otomatis dicoba ulang
+                        // saat online. Hanya penolakan server yang mengurangi retry.
+                        await offlineQueue.clearSyncing(u.id);
                         failedIds.push(u.id);
                     }
                 }
@@ -299,6 +337,14 @@
                     self.syncOfflineUploads();
                 }
             }, 30000);
+
+            // ★ Fix bug stuck: SW melaporkan CSRF basi (419) — ambil token segar & sync ulang
+            navigator.serviceWorker.addEventListener('message', (event) => {
+                if (event.data && event.data.type === 'CSRF_EXPIRED') {
+                    console.log('=== SW melaporkan CSRF expired, sync ulang dengan token segar ===');
+                    self.syncOfflineUploads();
+                }
+            });
         }
     }">
         <div class="py-12">
@@ -317,9 +363,11 @@
                             <span x-text="isOnline ? 'Online' : 'Offline'"></span>
                         </div>
                         
-                        <!-- Offline Upload Indicator & Sync Button -->
-                        <div x-show="offlineUploads.length > 0" class="flex items-center space-x-2">
-                            <div class="flex items-center px-3 py-2 rounded-md text-sm"
+                        <!-- Offline Upload Indicator & Sync Button
+                             ★ Selalu tampil untuk auditee — supaya user tidak
+                             bingung mencari tombol sinkronisasi -->
+                        <div class="flex items-center space-x-2">
+                            <div x-show="offlineUploads.length > 0" class="flex items-center px-3 py-2 rounded-md text-sm"
                                  :class="isSyncing ? 'bg-blue-100 text-blue-800' : 'bg-orange-100 text-orange-800'">
                                 <svg x-show="!isSyncing" class="w-4 h-4 mr-2" fill="currentColor" viewBox="0 0 20 20">
                                     <path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd"></path>
@@ -465,6 +513,29 @@
                                             </td>
                                         </tr>
                                     @endforelse
+
+                                    <!-- ★ Dokumen di antrean offline (IndexedDB) — tampil saat offline
+                                         tanpa perlu refresh, status "Menunggu sinkronisasi" -->
+                                    <template x-for="u in offlineUploads" :key="u.id">
+                                        <tr class="hover:bg-gray-50 bg-orange-50/50">
+                                            <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                                                <span x-text="u.nama_dokumen"></span>
+                                                <span class="block text-xs text-orange-600">(tersimpan offline, menunggu koneksi)</span>
+                                            </td>
+                                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"
+                                                x-text="temuanKodes[u.temuan_id] || ('#' + u.temuan_id)"></td>
+                                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"
+                                                x-text="new Date(u.createdAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })"></td>
+                                            <td class="px-6 py-4 whitespace-nowrap text-sm">
+                                                <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-orange-100 text-orange-800">
+                                                    <span x-text="u.attempts > 0 ? ('Gagal sync (' + u.attempts + 'x)') : 'Menunggu sinkronisasi'"></span>
+                                                </span>
+                                            </td>
+                                            <td class="px-6 py-4 whitespace-nowrap text-right text-sm text-gray-400">
+                                                <span title="Aksi tersedia setelah dokumen tersinkron">—</span>
+                                            </td>
+                                        </tr>
+                                    </template>
                                 </tbody>
                             </table>
                         </div>

@@ -28,6 +28,13 @@ class BuktiPendukungController extends Controller
      */
     public function store(Request $request)
     {
+        // Debug sinkronisasi offline: catat tiap POST yang masuk + hasilnya
+        logger()->info('[bukti-pendukung] POST masuk', [
+            'ajax' => $request->hasHeader('X-Requested-With'),
+            'nama' => $request->input('nama_dokumen'),
+            'ada_file' => $request->hasFile('file'),
+        ]);
+
         $request->validate([
             'temuan_id' => 'required|exists:temuans,id',
             'nama_dokumen' => 'required|string|max:255',
@@ -36,13 +43,23 @@ class BuktiPendukungController extends Controller
 
         $filePath = $request->file('file')->store('public/bukti_pendukung');
 
-        Bukti::create([
+        $bukti = Bukti::create([
             'temuan_id' => $request->temuan_id,
             'nama_dokumen' => $request->nama_dokumen,
             'file_path' => $filePath,
             'pengguna_unggah_id' => Auth::id(),
             'status' => 'menunggu verifikasi',
         ]);
+
+        // Untuk request AJAX/sync offline (fetch dari JS), balas JSON supaya
+        // sinkronisasi bisa membedakan sukses (201) vs redirect biasa (302).
+        if ($request->expectsJson() || $request->ajax() || $request->hasHeader('X-Requested-With')) {
+            return response()->json([
+                'success' => true,
+                'message' => 'Dokumen berhasil diunggah.',
+                'id' => $bukti->id,
+            ], 201);
+        }
 
         return redirect()->route('bukti-pendukung.index')->with('success', 'Dokumen berhasil diunggah.');
     }

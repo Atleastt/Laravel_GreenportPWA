@@ -124,6 +124,18 @@
             const store = await tx(STORE, 'readonly');
             const all = await requestToPromise(store.getAll());
             return all.filter((i) => i.status === 'pending')
+                      // Skip item yang sedang diproses oleh jalur lain (SW/halaman)
+                      // dalam 60 detik terakhir — mencegah upload dobel.
+                      .filter((i) => !i.syncingAt || Date.now() - i.syncingAt > 60000)
+                      .sort((a, b) => a.createdAt - b.createdAt);
+        },
+
+        /** ★ Semua item antrean (pending + failed) — untuk tampilan UI supaya
+         *  item gagal tidak "hilang diam-diam" dari tabel */
+        async list() {
+            const store = await tx(STORE, 'readonly');
+            const all = await requestToPromise(store.getAll());
+            return all.filter((i) => i.status === 'pending' || i.status === 'failed')
                       .sort((a, b) => a.createdAt - b.createdAt);
         },
 
@@ -142,13 +154,37 @@
             await requestToPromise(store.delete(id));
         },
 
-        /** Tandai gagal: naikkan counter attempts (dipakai retry di P4) */
-        async markFailed(id) {
+        /** Tandai gagal: naikkan counter attempts; setelah MAX_ATTEMPTS status jadi 'failed' */
+        async markFailed(id, maxAttempts = 5) {
             const store = await tx(STORE, 'readwrite');
             const item = await requestToPromise(store.get(id));
             if (!item) return;
             item.attempts = (item.attempts || 0) + 1;
             item.lastErrorAt = Date.now();
+            // Item yang gagal berulang (mis. CSRF basi / validasi selalu menolak)
+            // tidak boleh menyumbat antrean selamanya — tandai 'failed'
+            // agar berhenti dari siklus retry otomatis.
+            if (item.attempts >= maxAttempts) {
+                item.status = 'failed';
+            }
+            await requestToPromise(store.put(item));
+        },
+
+        /** Tandai sedang diproses (klaim) supaya SW & halaman tidak sync dobel */
+        async markSyncing(id) {
+            const store = await tx(STORE, 'readwrite');
+            const item = await requestToPromise(store.get(id));
+            if (!item) return;
+            item.syncingAt = Date.now();
+            await requestToPromise(store.put(item));
+        },
+
+        /** Bersihkan klaim sync (sukses sudah dihapus; gagal kembali 'pending') */
+        async clearSyncing(id) {
+            const store = await tx(STORE, 'readwrite');
+            const item = await requestToPromise(store.get(id));
+            if (!item) return;
+            delete item.syncingAt;
             await requestToPromise(store.put(item));
         },
 
@@ -156,6 +192,30 @@
         async clearAll() {
             const store = await tx(STORE, 'readwrite');
             await requestToPromise(store.clear());
+        },
+
+        /**
+         ★ Pulihkan item 'failed' → 'pending' (reset counter).
+         Dipanggil saat sync dimulai: item yang pernah gagal karena bug lama
+         (counter naik saat offline) diadili ulang, bukan dibuang permanen.
+         */
+        async resetFailed() {
+            const store = await tx(STORE, 'readwrite');
+            const all = await requestToPromise(store.getAll());
+            let restored = 0;
+            for (const item of all) {
+                if (item.status === 'failed') {
+                    item.status = 'pending';
+                    item.attempts = 0;
+                    delete item.syncingAt;
+                    await requestToPromise(store.put(item));
+                    restored++;
+                }
+            }
+            if (restored > 0) {
+                console.log(`[offline-queue] ${restored} item gagal dipulihkan ke 'pending'`);
+            }
+            return restored;
         },
 
         /**
