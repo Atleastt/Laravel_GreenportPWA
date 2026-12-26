@@ -240,7 +240,6 @@ Route::middleware([
         Route::get('tugas/{audit}/criterion/{criterion}/edit', [\App\Http\Controllers\Auditee\TugasController::class, 'editTindakLanjut'])->name('tindak_lanjut.edit');
         Route::post('tugas/{audit}/criterion/{criterion}', [\App\Http\Controllers\Auditee\TugasController::class, 'updateTindakLanjut'])->name('tindak_lanjut.update');
         Route::patch('tugas/{audit}/items/{item}', [\App\Http\Controllers\Auditee\ChecklistController::class, 'updateItem'])->name('tugas.items.update');
-        Route::post('uploads', [\App\Http\Controllers\Auditee\UploadController::class, 'store'])->name('uploads.store');
     });
 
     // Notification Routes

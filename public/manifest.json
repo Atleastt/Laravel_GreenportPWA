@@ -37,9 +37,6 @@
     }
   ],
   "offline_enabled": true,
-  "serviceworker": {
-    "src": "/serviceworker.js"
-  },
   "scope": "/",
   "lang": "id-ID",
   "dir": "ltr"

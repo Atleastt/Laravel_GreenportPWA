@@ -504,7 +504,7 @@
                     <div>
                         <label for="file" class="block text-sm font-medium text-gray-700">File Dokumen</label>
                         <input type="file" name="file" id="file" class="mt-1 block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100" required>
-                        <p class="mt-1 text-xs text-gray-500">Tipe file: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG. Maks: 5MB.</p>
+                        <p class="mt-1 text-xs text-gray-500">Tipe file: PDF, DOC, DOCX, XLS, XLSX, JPG, PNG. Maks: 10MB.</p>
                     </div>
                     <div class="flex justify-end space-x-4 pt-5 border-t border-gray-200">
                         <button type="button" @click="uploadModalOpen = false" class="inline-flex items-center px-4 py-2 bg-white border border-gray-300 rounded-md font-semibold text-xs text-gray-700 uppercase tracking-widest shadow-sm hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 disabled:opacity-25 transition ease-in-out duration-150">Batal</button>

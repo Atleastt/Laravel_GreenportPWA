@@ -54,6 +54,13 @@ class BuktiPendukungController extends Controller
     {
         $bukti = Bukti::findOrFail($id);
 
+        // Otorisasi: hanya pemilik dokumen atau Auditor yang boleh membuka
+        $isOwner = $bukti->pengguna_unggah_id === Auth::id();
+        $isAuditor = Auth::user()->hasRole('Auditor');
+        if (!$isOwner && !$isAuditor) {
+            abort(403, 'Anda tidak berhak mengakses dokumen ini.');
+        }
+
         // Pastikan file ada sebelum mencoba mengaksesnya
         if (!Storage::exists($bukti->file_path)) {
             abort(404, 'File tidak ditemukan.');
@@ -68,6 +75,13 @@ class BuktiPendukungController extends Controller
     public function destroy(string $id)
     {
         $bukti = Bukti::findOrFail($id);
+
+        // Otorisasi: hanya pemilik dokumen atau Auditor yang boleh menghapus
+        $isOwner = $bukti->pengguna_unggah_id === Auth::id();
+        $isAuditor = Auth::user()->hasRole('Auditor');
+        if (!$isOwner && !$isAuditor) {
+            abort(403, 'Anda tidak berhak menghapus dokumen ini.');
+        }
 
         // Hapus file dari storage
         if (Storage::exists($bukti->file_path)) {
